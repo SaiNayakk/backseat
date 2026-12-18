@@ -158,15 +158,13 @@ def _ensure_remote_dir(sftp: paramiko.SFTPClient, remote_dir: str) -> None:
     """Create remote directory tree if it doesn't exist."""
     if not remote_dir or remote_dir == "/":
         return
-    parts = remote_dir.replace("\\", "/").split("/")
-    current = ""
-    for part in parts:
+    path = remote_dir.replace("\\", "/")
+    # Keep relative paths relative (to the SFTP working directory); only an absolute path starts at "/".
+    current = "/" if path.startswith("/") else ""
+    for part in path.split("/"):
         if not part:
-            current = "/"
             continue
-        current = f"{current}/{part}" if current != "/" else f"/{part}"
-        if current in ("", "/"):
-            continue
+        current = f"{current.rstrip('/')}/{part}" if current else part
         try:
             sftp.stat(current)
         except (IOError, OSError):

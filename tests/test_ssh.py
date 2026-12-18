@@ -297,10 +297,6 @@ def test_upload_missing_local_path_raises_and_closes_sftp(tmp_path, monkeypatch)
     assert sftp.closed is True
 
 
-@pytest.mark.xfail(
-    reason="_ensure_remote_dir prepends '/' to relative remote paths, creating '/rel' instead of 'rel'",
-    strict=True,
-)
 def test_upload_relative_remote_dir_creates_relative_dir(tmp_path, monkeypatch):
     src = tmp_path / "rel"
     src.mkdir()

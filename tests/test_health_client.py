@@ -403,10 +403,6 @@ def test_stream_app_logs_success_and_404(monkeypatch, conn):
         list(stream_app_logs(conn, "api"))
 
 
-@pytest.mark.xfail(
-    reason="stream_app_logs accesses e.response.text on an unread httpx.stream response, raising httpx.ResponseNotRead",
-    strict=True,
-)
 def test_stream_app_logs_http_error_raises_backseat_error(monkeypatch, conn):
     _install_mock_transport(
         monkeypatch,
