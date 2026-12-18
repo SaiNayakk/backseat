@@ -419,6 +419,9 @@ def stream_app_logs(conn: PhoneConnection, name: str) -> Iterator[str]:
         ) as r:
             if r.status_code == 404:
                 raise BackseatError(f"No app named '{name}'. Run [bold]backseat apps list[/bold].")
+            if r.is_error:
+                # A streamed body isn't read yet; read it so the error message can include it.
+                r.read()
             r.raise_for_status()
             for line in r.iter_lines():
                 yield line
