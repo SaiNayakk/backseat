@@ -743,3 +743,15 @@ def test_install_boot_script_and_main_flags(monkeypatch, capsys):
     assert ran["port"] == 9091
     assert ran["already_paired"] is False
     assert ran["app_run"] == {"host": "0.0.0.0", "port": 9091, "threaded": True}
+
+
+def test_save_token_overwrites_atomically_and_is_owner_only(monkeypatch):
+    agent.TOKEN_FILE.write_text("old", encoding="utf-8")
+    monkeypatch.setattr(agent, "SESSION_TOKEN", "tok-1")
+    agent._save_token()
+    monkeypatch.setattr(agent, "SESSION_TOKEN", "tok-2")
+    agent._save_token()
+    assert json.loads(agent.TOKEN_FILE.read_text(encoding="utf-8")) == {"session_token": "tok-2"}
+    assert not agent.TOKEN_FILE.with_suffix(".tmp").exists()
+    if sys.platform != "win32":
+        assert agent.TOKEN_FILE.stat().st_mode & 0o777 == 0o600
