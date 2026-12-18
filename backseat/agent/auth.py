@@ -1,6 +1,7 @@
 """Pairing, session token persistence, and request authentication."""
 
 import json
+import os
 import secrets
 import threading
 import time
@@ -69,8 +70,15 @@ def _load_persisted_token() -> None:
 
 
 def _save_token() -> None:
+    """Write the token owner-only (0600), atomically, so a crash can't leave a half-written file."""
     config.TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    config.TOKEN_FILE.write_text(json.dumps({"session_token": SESSION_TOKEN}), encoding="utf-8")
+    tmp = config.TOKEN_FILE.with_suffix(".tmp")
+    if tmp.exists():
+        tmp.unlink()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"session_token": SESSION_TOKEN}, f)
+    os.replace(tmp, config.TOKEN_FILE)
 
 
 def require_auth():
