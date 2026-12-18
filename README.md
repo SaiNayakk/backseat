@@ -162,22 +162,32 @@ processes — use `backseat deploy --start` / `backseat apps` for anything you w
 ### Cloudflare tunnels
 ```bash
 backseat tunnel start 3000        # expose port 3000 publicly via Cloudflare
-backseat tunnel status            # show the public URL
+backseat tunnel status            # show the public URL (or named tunnel routes)
 backseat tunnel stop              # stop the tunnel
 ```
+
+### Remote access (off-WiFi)
+```bash
+backseat remote enable            # expose the agent via a Cloudflare quick tunnel
+backseat remote status            # show whether remote access is active
+backseat remote sync              # refresh saved remote URL after an agent restart
+backseat remote disable           # stop remote access
+```
+
+Once enabled, `backseat` automatically uses the remote tunnel URL whenever your phone isn't
+reachable on LAN. Quick tunnel URLs rotate when the agent restarts, and `backseat` refreshes the
+saved URL automatically the next time you connect on WiFi (or via `backseat remote sync`).
 
 ---
 
 ## Web Dashboard
 
-Open in any browser on the same network:
+Open in any browser on the same network (public, read-only):
 ```
-http://<phone-ip>:8080/dashboard?token=<your-session-token>
+http://<phone-ip>:8080/dashboard
 ```
 
-Your session token is shown after `backseat init` and stored in `~/.backseat/config.json`.
-
-Shows: CPU, RAM, storage, uptime, request count, managed apps, Cloudflare tunnel status, and top processes. Auto-refreshes every 3 seconds. Works locally or publicly when a tunnel is active.
+Shows: CPU, RAM, storage, uptime, request count, managed app statuses, named Cloudflare tunnel hostnames, and top processes (without exposing commands, paths, PIDs, or logs). Auto-refreshes every 2 seconds. Works locally or publicly when a tunnel is active.
 
 ---
 
@@ -220,7 +230,7 @@ The session token is valid until you explicitly reset pairing. It's persisted on
 `~/.backseat/agent/token.json` specifically so a crash or reboot doesn't force re-pairing — which
 means a compromised token stays valid indefinitely, not just until the next restart.
 
-*Mitigation:* Token is stored at `~/.backseat/config.json` (laptop) and `~/.backseat/agent/token.json` (phone) with `0600` permissions (owner read/write only) on Unix. Run `backseat-agent --reset-pairing` to invalidate the current token and require a fresh pairing code.
+*Mitigation:* Token is stored at `~/.backseat/config.json` (laptop, `0600` permissions on Unix) and `~/.backseat/agent/token.json` (phone). Run `backseat-agent --reset-pairing` to invalidate the current token and require a fresh pairing code.
 
 **3. `/run` and `/apps` execute arbitrary shell commands, unsandboxed**
 
@@ -232,11 +242,11 @@ It's protected behind the session token.
 *Mitigation:* Keep your token secure and only deploy code you trust — same trust model as running
 it on a shared server. Never expose port 8080 to the public internet directly.
 
-**4. Web dashboard token in URL**
+**4. Web dashboard and `/public/*` endpoints are unauthenticated**
 
-The dashboard authenticates via `?token=` query parameter, which appears in browser history and access logs.
+`/dashboard`, `/public/status`, and `/public/vitals` require no session token so the dashboard can be viewed without credentials.
 
-*Mitigation:* Don't use the dashboard on shared computers. Cookie-based auth is on the roadmap.
+*Mitigation:* These endpoints are read-only and expose only system metrics, app names/states/uptimes, battery info, and named tunnel hostnames — never commands, paths, PIDs, logs, or control actions.
 
 **5. Auto-restarted apps keep running even if you forget about them**
 
@@ -256,10 +266,11 @@ Only one laptop can be paired at a time. A second pairing attempt returns 409. T
 ## Config
 
 `~/.backseat/config.json` (laptop) stores your phone connections and saved commands.
-`~/.backseat/agent/` (phone) stores the persisted session token, the registered apps list, and
-per-app logs.
+`~/.backseat/agent/` (phone) stores the persisted session token (`token.json`), registered apps
+(`apps.json`), runtime PIDs (`runtime.json`), remote-access flag (`remote_enabled`), and per-app
+logs (`logs/`).
 
-- Permissions: `0600` on Unix (owner-only)
+- Permissions: `0600` on Unix (owner-only) for `~/.backseat/config.json`
 - **Passwords are never stored** — prompted at runtime if you use password auth
 - Writes are atomic to prevent corruption
 

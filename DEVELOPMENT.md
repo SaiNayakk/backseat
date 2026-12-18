@@ -17,16 +17,17 @@ health, and manage Cloudflare tunnels — all from your laptop terminal.
 
 ### Two sides, one package:
 1. **`backseat/`** — Python CLI (Typer + Rich), runs on your laptop
-2. **`backseat/agent.py`** — Flask HTTP server, runs inside Termux on your phone
+2. **`backseat/agent/`** — Flask HTTP server package, runs inside Termux on your phone
 
-Both ship from the same `backseat` package and `pyproject.toml` — there is no separate `agent/`
-directory or FastAPI process; `backseat-agent` is a console-script entry point into
-`backseat/agent.py`.
+Both ship from the same `backseat` package and `pyproject.toml` — there is no separate top-level
+`agent/` directory or FastAPI process; `backseat-agent` is a console-script entry point into
+`backseat.agent:main` (defined in `backseat/agent/server.py`, with `backseat/agent/__init__.py`
+re-exporting package symbols and `backseat/agent/__main__.py` supporting `python -m backseat.agent`).
 
 ### How they talk:
 | Channel | Used for |
 |---|---|
-| HTTP (httpx → Flask) | Health stats, running commands, managed apps, tunnel management |
+| HTTP (httpx → Flask) | Health stats, running commands, managed apps, tunnel & remote access |
 | SSH/SCP (paramiko) | Deploying files, SSH fallback when agent is down |
 
 ### Auth flow:
@@ -43,12 +44,13 @@ directory or FastAPI process; `backseat-agent` is a console-script entry point i
 instead of firing a detached SSH `nohup` process. The agent then owns its lifecycle:
 - Spawned via `subprocess.Popen(..., start_new_session=True)` (non-Windows) so it survives the
   agent process dying, not just a laptop disconnect.
-- A watchdog thread (`_watchdog_loop` in `agent.py`) polls liveness every 3s and restarts crashed
+- A watchdog thread (`_watchdog_loop` in `backseat/agent/supervisor.py`) polls liveness every 3s and restarts crashed
   apps, with exponential backoff capped at 60s between attempts.
 - App registration (name, command, cwd, desired running/stopped state) is persisted to
   `~/.backseat/agent/apps.json` on the phone, so it survives an agent restart. On startup the
-  agent tries to re-adopt an already-running process by matching cmdline against the recorded
-  command (pids aren't persisted — they aren't stable across a reboot).
+  agent first checks `~/.backseat/agent/runtime.json` (persisted pid and process start time) to
+  re-adopt the exact running process, and falls back to matching cmdline/cwd against live
+  processes (pids aren't meaningful across a phone reboot).
 - stdout/stderr are captured to `~/.backseat/agent/logs/<name>.log` (rotated at 5MB, one backup
   kept), readable via `backseat apps logs <name>` (tail or `--follow` streaming).
 
@@ -59,22 +61,45 @@ the separate Termux:Boot app from F-Droid; Termux itself has no boot hook.
 ## Project Structure
 ```
 backseat/
+├── .github/
+│   └── workflows/
+│       └── ci.yml      # GitHub Actions CI (compile, public endpoint smoke checks, pytest)
 ├── backseat/
 │   ├── __init__.py
 │   ├── __main__.py     # python -m backseat entry point
-│   ├── cli.py          # all CLI commands (typer): deploy, run, apps, tunnel, ...
+│   ├── cli.py          # all CLI commands (typer): deploy, run, apps, tunnel, remote, ...
 │   ├── config.py       # pydantic models + laptop config file (~/.backseat/config.json)
-│   ├── ssh.py          # SSH + SCP via paramiko
-│   ├── health.py       # HTTP client for agent API (health, apps, tunnel)
+│   ├── ssh.py          # SSH + SFTP upload via paramiko
+│   ├── health.py       # HTTP client for agent API (health, apps, tunnel, remote)
 │   ├── dashboard.py    # Rich live terminal dashboard
-│   └── agent.py        # Flask server — runs ON the phone in Termux
-├── npm/                 # `npm install -g backseat` wrapper that shells out to pip
-├── DEVELOPMENT.md       # this file
+│   └── agent/          # Flask server package — runs ON the phone in Termux
+│       ├── __init__.py     # re-exports submodule symbols for compatibility
+│       ├── __main__.py     # python -m backseat.agent entry point
+│       ├── config.py       # paths, constants, logging, check_dependencies()
+│       ├── auth.py         # pairing, session token persistence, request auth
+│       ├── supervisor.py   # managed app persistence, lifecycle, adoption, watchdog
+│       ├── tunnel.py       # Cloudflare quick/named tunnels & remote self-tunnel
+│       ├── metrics.py      # system metrics, Termux battery, public status/vitals caches
+│       ├── dashboard.py    # web dashboard HTML template & security headers
+│       ├── handlers.py     # Flask HTTP route handlers
+│       └── server.py       # Flask app setup, Termux:Boot installer, signals, main()
+├── npm/                # `npm install -g backseat` wrapper that shells out to pip
+├── tests/              # pytest tests (characterization + supervisor tests)
+├── DEVELOPMENT.md      # this file
 ├── README.md
 ├── LICENSE
 ├── pyproject.toml
-└── requirements.txt
+├── requirements.txt
+└── termux-setup.sh     # one-command Termux setup script
 ```
+
+## Running Tests
+```bash
+pip install -e ".[agent,cli]" pytest
+pytest -q
+```
+
+CI (`.github/workflows/ci.yml`) runs `python -m compileall -q backseat`, public endpoint smoke checks, and `python -m pytest -q tests` on pushes to `main` and pull requests.
 
 ## CLI Reference
 ```bash
@@ -93,15 +118,22 @@ backseat apps logs <name> [-f]    # tail or follow an app's combined stdout/stde
 backseat apps start/stop/restart/remove <name>
 backseat tunnel start <port>      # start Cloudflare quick tunnel on phone
 backseat tunnel stop              # stop tunnel
-backseat tunnel status            # show tunnel URL
+backseat tunnel status            # show tunnel URL or named tunnel routes
+backseat remote enable            # expose agent over Cloudflare quick tunnel for off-WiFi access
+backseat remote status            # show remote access status and URL
+backseat remote sync              # refresh saved remote URL after an agent restart
+backseat remote disable           # stop remote access
 ```
 
 ## Agent API
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
+| GET | / | None | Redirect to `/dashboard` |
 | GET | /ping | None | Reachability check (used before pairing) |
 | POST | /pair | None | Exchange pairing code for session token |
 | GET | /health | Token | CPU, RAM, storage, uptime, request count, processes |
+| GET | /public/status | None | Public read-only status (metrics, app states, named tunnel hostnames, battery) |
+| GET | /public/vitals | None | Public summary (`apps_up`, `apps_total`, CPU, uptime, battery) |
 | POST | /run | Token | Run shell command, return stdout/stderr/code |
 | GET | /apps | Token | List managed apps + runtime status |
 | POST | /apps | Token | Register + start a managed app `{name, command, cwd}` |
@@ -110,10 +142,13 @@ backseat tunnel status            # show tunnel URL
 | POST | /apps/\<name\>/restart | Token | Stop then start, resets restart_count |
 | DELETE | /apps/\<name\> | Token | Stop, forget, delete its log file |
 | GET | /apps/\<name\>/logs | Token | `?lines=N` tail, or `?follow=1` to stream (chunked) |
-| GET | /tunnel/status | Token | Tunnel active state + public URL |
+| GET | /tunnel/status | Token | Tunnel active state + URL or named routes |
 | POST | /tunnel/start | Token | Start cloudflared quick tunnel |
 | POST | /tunnel/stop | Token | Stop active tunnel |
-| GET | /dashboard | Token (query param) | Web dashboard HTML |
+| GET | /remote/status | Token | Remote self-tunnel active state + URL |
+| POST | /remote/enable | Token | Enable persistent remote self-tunnel |
+| POST | /remote/disable | Token | Disable remote self-tunnel |
+| GET | /dashboard | None | Public read-only web dashboard HTML |
 
 ## Key Libraries
 | Library | Side | Purpose |
@@ -122,7 +157,7 @@ backseat tunnel status            # show tunnel URL
 | `rich` | laptop | Terminal dashboard + formatting |
 | `paramiko` | laptop | SSH + SCP |
 | `httpx` | laptop | HTTP client for agent API (incl. streaming log follow) |
-| `pydantic` | both | Models + config validation |
+| `pydantic` | laptop | Models + config validation |
 | `flask` | phone | HTTP server |
 | `psutil` | phone | System metrics + liveness/adoption checks for managed apps |
 | `qrcode` | phone | QR code on startup |
@@ -131,7 +166,8 @@ backseat tunnel status            # show tunnel URL
 - `~/.backseat/config.json` (laptop) — connections and saved commands. `0600` on Unix, atomic
   writes (`.tmp` → rename).
 - `~/.backseat/agent/` (phone) — `token.json` (persisted session token), `apps.json` (registered
-  apps + desired state), `logs/<name>.log` (per-app output).
+  apps + desired state), `runtime.json` (pid + start time for re-adoption), `remote_enabled`
+  (flag file to auto-start the remote self-tunnel), `logs/<name>.log` (per-app output).
 
 ## Phone Setup
 ```bash
@@ -151,12 +187,15 @@ backseat-agent --install-boot
   they need the watchdog.
 - Directory SCP walks the tree manually — paramiko has no `scp -r`
 - Never use `typer.prompt()` or `input()` inside a `rich.live.Live` context — corrupts output
-- Agent uses `threading.Lock`/`RLock` for tunnel state and app-registry mutations respectively
-  (`_tunnel_lock`, `_apps_lock`)
+- Agent uses `threading.Lock`/`RLock` across submodules: `_tunnel_lock` and `_remote_lock` in
+  `backseat/agent/tunnel.py`, `_apps_lock` in `backseat/agent/supervisor.py`, `_paired_lock` in
+  `backseat/agent/auth.py`, and `_vitals_lock` in `backseat/agent/metrics.py`
 - Rich Live dashboard polls health + tunnel + apps sequentially (2s interval)
-- `check_dependencies()` in agent.py gives a clean error if packages are missing
-- Both `cli.py` and `agent.py` reconfigure stdout/stderr to UTF-8 on import/startup — Rich's
-  checkmarks/bullets and the QR code otherwise crash on Windows' legacy console codepage (harmless
-  on Termux, which is always UTF-8, but breaks local testing on Windows)
-- App liveness/re-adoption after a restart is a heuristic (cmdline substring match via `psutil`),
-  not exact — pids aren't persisted since they aren't stable across a reboot
+- `check_dependencies()` in `backseat/agent/config.py` gives a clean error if packages are missing
+- `backseat/cli.py` (stdout/stderr on import) and `backseat/agent/server.py` (stdout on startup in
+  `main()`) reconfigure console streams to UTF-8 — Rich's checkmarks/bullets and the QR code
+  otherwise crash on Windows' legacy console codepage (harmless on Termux, which is always UTF-8,
+  but matters for local testing on Windows)
+- App re-adoption after an agent restart first checks `runtime.json` (`pid` + process start time
+  via `psutil` or `/proc/<pid>/stat`), then falls back to a cmdline/cwd match via `psutil`
+  (skipping shells in `SHELL_NAMES`) — pids aren't stable across a phone reboot
