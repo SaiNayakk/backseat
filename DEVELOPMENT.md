@@ -95,7 +95,7 @@ backseat/
 
 ## Running Tests
 ```bash
-pip install -e ".[agent,cli]" pytest
+pip install -e ".[agent,cli,deploy]" pytest
 pytest -q
 ```
 
