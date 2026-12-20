@@ -85,3 +85,23 @@ def test_restart_adopts_the_exact_process():
     agent._apps.clear()
     agent._load_and_start_apps()
     assert agent._apps["demo"]["pid"] == pid, "should adopt the same process, not start another"
+
+
+def test_adopted_process_that_changed_its_command_line_is_still_alive(tmp_path):
+    """An app that exec()s into another program (sh run.sh -> proot) keeps its pid and start time,
+    but not its command line or cwd; the agent must not take it for dead and start a second copy."""
+    import subprocess
+
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=other)
+    try:
+        app = agent._new_app_entry("t3", "sh run.sh", str(tmp_path))
+        app.update(pid=proc.pid, create_time=agent._create_time(proc.pid), status="running")
+        assert agent._is_app_alive(app)
+
+        app["create_time"] = (app["create_time"] or 0) + 1000  # a reused pid: a different process
+        assert not agent._is_app_alive(app)
+    finally:
+        proc.kill()
+        proc.wait()

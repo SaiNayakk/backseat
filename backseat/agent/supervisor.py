@@ -190,6 +190,15 @@ def _is_app_alive(app: dict) -> bool:
     pid = app.get("pid")
     if not pid or not psutil.pid_exists(pid):
         return False
+    # Same pid and same start time is the same process, whatever it looks like now: an app
+    # that exec()s (e.g. `sh run.sh` becoming proot) changes both its command line and its
+    # cwd, and matching those made the agent think T3 was dead after an agent restart and
+    # start a second copy every few seconds (2026-12-21).
+    known = app.get("create_time")
+    if known is not None:
+        current = _create_time(pid)
+        if current is not None and abs(current - known) < 1:
+            return True
     try:
         candidate = psutil.Process(pid)
         cmdline = " ".join(candidate.cmdline())
