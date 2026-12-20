@@ -86,6 +86,9 @@ _EXPORT_MAP = {
     "_app_public": supervisor,
     "_load_and_start_apps": supervisor,
     "_watchdog_loop": supervisor,
+    "_watchdog_tick": supervisor,
+    "_try_start": supervisor,
+    "_guard_check": supervisor,
     # tunnel
     "_tunnel_process": tunnel,
     "_tunnel_url": tunnel,
