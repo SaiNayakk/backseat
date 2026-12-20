@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from flask import Flask, Response, jsonify, redirect, request, stream_with_context
 
-from . import auth, config, dashboard as dashboard_mod, metrics, supervisor, tunnel
+from . import auth, config, dashboard as dashboard_mod, guard, metrics, supervisor, tunnel
 
 
 def root():
@@ -179,6 +179,7 @@ def apps_create():
     name = (body.get("name") or "").strip()
     command = (body.get("command") or "").strip()
     cwd = body.get("cwd")
+    heavy = bool(body.get("heavy", False))
 
     if not config.APP_NAME_RE.match(name):
         return jsonify({"detail": "name must be 1-64 chars: letters, digits, '-', '_'"}), 400
@@ -190,7 +191,10 @@ def apps_create():
             return jsonify(
                 {"detail": f"App '{name}' already exists. Remove it first or use /apps/{name}/restart."}
             ), 409
-        app_entry = supervisor._new_app_entry(name, command, cwd)
+        app_entry = supervisor._new_app_entry(name, command, cwd, heavy)
+        reasons = guard.start_refusal(app_entry)
+        if reasons:
+            return _guard_refusal(name, reasons)
         supervisor._apps[name] = app_entry
         supervisor._spawn_app(app_entry)
         supervisor._persist_apps()
@@ -208,10 +212,17 @@ def apps_start(name: str):
         app_entry = supervisor._apps.get(name)
         if not app_entry:
             return jsonify({"detail": f"No app named '{name}'."}), 404
+        alive = supervisor._is_app_alive(app_entry)
+        if not alive:
+            reasons = guard.start_refusal(app_entry)
+            if reasons:
+                return _guard_refusal(name, reasons)
         app_entry["desired_state"] = "running"
         app_entry["restart_count"] = 0
         app_entry["next_restart_at"] = 0.0
-        if not supervisor._is_app_alive(app_entry):
+        app_entry["boot_hold_until"] = 0.0
+        app_entry["held_reasons"] = []
+        if not alive:
             supervisor._spawn_app(app_entry)
         supervisor._persist_apps()
         return jsonify(supervisor._app_public(app_entry))
@@ -239,6 +250,10 @@ def apps_restart(name: str):
         app_entry = supervisor._apps.get(name)
         if not app_entry:
             return jsonify({"detail": f"No app named '{name}'."}), 404
+        # Checked before stopping: a refused restart leaves the running copy alone. While a heavy
+        # app runs, its own memory counts against it, so only the trip state is checked here.
+        if guard.is_heavy(app_entry) and guard.tripped():
+            return _guard_refusal(name, guard.start_refusal(app_entry))
         supervisor._stop_app_process(app_entry)
         app_entry["desired_state"] = "running"
         app_entry["restart_count"] = 0
@@ -246,6 +261,43 @@ def apps_restart(name: str):
         supervisor._spawn_app(app_entry)
         supervisor._persist_apps()
         return jsonify(supervisor._app_public(app_entry))
+
+
+def _guard_refusal(name: str, reasons: list[str]):
+    config.log.warning(f"Refused to start heavy app '{name}': {'; '.join(reasons)}")
+    return jsonify({"detail": "memory guard refused the start", "app": name, "reasons": reasons}), 409
+
+
+def apps_update(name: str):
+    """PATCH /apps/<name> {"heavy": bool}: mark an app heavy (governed by the memory guard) or light."""
+    err = auth.require_auth()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if "heavy" not in body:
+        return jsonify({"detail": "nothing to update; supported field: heavy"}), 400
+    with supervisor._apps_lock:
+        app_entry = supervisor._apps.get(name)
+        if not app_entry:
+            return jsonify({"detail": f"No app named '{name}'."}), 404
+        app_entry["heavy"] = bool(body["heavy"])
+        supervisor._persist_apps()
+        return jsonify(supervisor._app_public(app_entry))
+
+
+def guard_status():
+    err = auth.require_auth()
+    if err:
+        return err
+    return jsonify(guard.status())
+
+
+def guard_clear():
+    err = auth.require_auth()
+    if err:
+        return err
+    was = guard.clear()
+    return jsonify({"cleared": was, **guard.status()})
 
 
 def apps_remove(name: str):
@@ -409,6 +461,9 @@ def register_routes(flask_app: Flask) -> None:
     flask_app.post("/apps/<name>/stop")(apps_stop)
     flask_app.post("/apps/<name>/restart")(apps_restart)
     flask_app.delete("/apps/<name>")(apps_remove)
+    flask_app.patch("/apps/<name>")(apps_update)
+    flask_app.get("/guard")(guard_status)
+    flask_app.post("/guard/clear")(guard_clear)
     flask_app.get("/apps/<name>/logs")(apps_logs)
     flask_app.get("/tunnel/status")(tunnel_status)
     flask_app.post("/tunnel/start")(tunnel_start)

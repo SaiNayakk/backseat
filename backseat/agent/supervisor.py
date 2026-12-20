@@ -13,12 +13,12 @@ from typing import Optional
 
 import psutil
 
-from . import config
+from . import config, guard
 
 # Managed long-running processes ("apps"), keyed by name.
-# Persisted fields: name, command, cwd, desired_state ("running"/"stopped").
+# Persisted fields: name, command, cwd, desired_state ("running"/"stopped"), heavy.
 # Runtime-only fields (never written to disk): _proc, pid, status, restart_count,
-# started_at, next_restart_at.
+# started_at, next_restart_at, boot_hold_until, held_reasons.
 _apps: dict[str, dict] = {}
 _apps_lock = threading.RLock()
 
@@ -34,6 +34,7 @@ def _persist_apps() -> None:
                 "command": a["command"],
                 "cwd": a.get("cwd"),
                 "desired_state": a["desired_state"],
+                **({"heavy": True} if a.get("heavy") else {}),
             }
             for a in _apps.values()
         ]
@@ -53,8 +54,11 @@ def _load_apps_file() -> list[dict]:
         return []
 
 
-def _new_app_entry(name: str, command: str, cwd: Optional[str]) -> dict:
+def _new_app_entry(name: str, command: str, cwd: Optional[str], heavy: bool = False) -> dict:
     return {
+        "heavy": bool(heavy),
+        "boot_hold_until": 0.0,
+        "held_reasons": [],
         "name": name,
         "command": command,
         "cwd": cwd,
@@ -289,7 +293,23 @@ def _app_public(app: dict) -> dict:
         "uptime_seconds": uptime,
         "restart_count": app["restart_count"],
         "desired_state": app["desired_state"],
+        "heavy": bool(app.get("heavy")),
+        "held_reasons": list(app.get("held_reasons") or []),
     }
+
+
+def _try_start(app: dict) -> list[str]:
+    """Start the app unless the memory guard refuses; returns the refusal reasons. Caller holds _apps_lock."""
+    reasons = guard.start_refusal(app)
+    if reasons:
+        if reasons != app.get("held_reasons"):
+            config.log.warning(f"App '{app['name']}' held by the memory guard: {'; '.join(reasons)}")
+        app["held_reasons"] = reasons
+        app["status"] = "held"
+        return reasons
+    app["held_reasons"] = []
+    _spawn_app(app)
+    return []
 
 
 def _load_and_start_apps() -> None:
@@ -301,7 +321,7 @@ def _load_and_start_apps() -> None:
             name = entry.get("name")
             if not name or not config.APP_NAME_RE.match(name):
                 continue
-            app = _new_app_entry(name, entry["command"], entry.get("cwd"))
+            app = _new_app_entry(name, entry["command"], entry.get("cwd"), entry.get("heavy", False))
             app["desired_state"] = entry.get("desired_state", "running")
             _apps[name] = app
             if app["desired_state"] != "running":
@@ -347,42 +367,88 @@ def _load_and_start_apps() -> None:
                     adopted = True
                     config.log.info(f"App '{name}' already running (pid {pick}), adopted.")
             if not adopted:
-                _spawn_app(app)
+                if app["heavy"]:
+                    # Heavy apps don't pile onto a phone that has just booted: the watchdog
+                    # starts them after the boot delay, and only if the memory guard allows.
+                    app["boot_hold_until"] = time.time() + guard.limits()["boot_delay_seconds"]
+                    app["status"] = "waiting"
+                    config.log.info(f"App '{name}' is heavy: starting after the boot delay, if memory allows.")
+                else:
+                    _spawn_app(app)
         _save_runtime()
+
+
+def _guard_check() -> None:
+    """Stop every heavy app and trip the guard when memory runs out. Caller holds _apps_lock."""
+    heavy_running = [a for a in _apps.values() if a.get("heavy") and _is_app_alive(a)]
+    if not heavy_running:
+        guard.read_memory()  # keep the reading fresh for /guard
+        return
+    reasons = guard.stop_reasons(guard.read_memory())
+    if not reasons:
+        return
+    stopped = []
+    for app in heavy_running:
+        app["desired_state"] = "stopped"
+        _stop_app_process(app)
+        stopped.append(app["name"])
+    _persist_apps()
+    guard.trip(reasons, stopped)
+
+
+_next_guard_check = 0.0
 
 
 def _watchdog_loop() -> None:
     while True:
         time.sleep(config.WATCHDOG_INTERVAL)
-        with _apps_lock:
-            for app in list(_apps.values()):
-                if app["desired_state"] != "running":
-                    continue
-                if _is_app_alive(app):
-                    if app["status"] != "running":
-                        app["status"] = "running"
-                    if (
-                        app.get("started_at")
-                        and app["restart_count"] > 0
-                        and time.time() - app["started_at"] > config.STABLE_AFTER_SECONDS
-                    ):
-                        app["restart_count"] = 0
-                    continue
+        _watchdog_tick()
 
-                # Process is dead but should be running — restart with backoff.
-                app["status"] = "crashed"
-                app["pid"] = None
-                app["_proc"] = None
-                now = time.time()
-                if now < app.get("next_restart_at", 0):
+
+def _watchdog_tick() -> None:
+    """One watchdog pass: the memory guard (every check interval), then restarts."""
+    global _next_guard_check
+    with _apps_lock:
+        if time.time() >= _next_guard_check:
+            _next_guard_check = time.time() + guard.limits()["check_interval_seconds"]
+            _guard_check()
+        for app in list(_apps.values()):
+            if app["desired_state"] != "running":
+                continue
+            if _is_app_alive(app):
+                if app["status"] != "running":
+                    app["status"] = "running"
+                if (
+                    app.get("started_at")
+                    and app["restart_count"] > 0
+                    and time.time() - app["started_at"] > config.STABLE_AFTER_SECONDS
+                ):
+                    app["restart_count"] = 0
+                continue
+
+            now = time.time()
+            if app.get("heavy") and app["status"] in ("waiting", "held"):
+                # Never started (boot delay) or held by the guard: not a crash, no backoff count.
+                if now < app.get("boot_hold_until", 0) or now < app.get("next_restart_at", 0):
                     continue
-                app["restart_count"] += 1
-                backoff = min(2 ** min(app["restart_count"], 6), config.MAX_BACKOFF_SECONDS)
-                # Won't attempt another restart within `backoff` seconds even if
-                # this one also dies immediately — caps restart-loop frequency.
-                app["next_restart_at"] = now + backoff
-                config.log.warning(
-                    f"App '{app['name']}' is down, restarting "
-                    f"(attempt {app['restart_count']}, cooldown {backoff}s)"
-                )
-                _spawn_app(app)
+                if _try_start(app):
+                    app["next_restart_at"] = now + guard.limits()["check_interval_seconds"]
+                continue
+
+            # Process is dead but should be running — restart with backoff.
+            app["status"] = "crashed"
+            app["pid"] = None
+            app["_proc"] = None
+            if now < app.get("next_restart_at", 0):
+                continue
+            app["restart_count"] += 1
+            backoff = min(2 ** min(app["restart_count"], 6), config.MAX_BACKOFF_SECONDS)
+            # Won't attempt another restart within `backoff` seconds even if
+            # this one also dies immediately — caps restart-loop frequency.
+            app["next_restart_at"] = now + backoff
+            config.log.warning(
+                f"App '{app['name']}' is down, restarting "
+                f"(attempt {app['restart_count']}, cooldown {backoff}s)"
+            )
+            if _try_start(app):
+                app["next_restart_at"] = now + max(backoff, guard.limits()["check_interval_seconds"])

@@ -210,6 +210,33 @@ Session pairing already survives an agent restart on its own — `backseat-agent
 session token to disk, so you won't need to run `backseat init` again unless you explicitly reset
 it with `backseat-agent --reset-pairing`.
 
+### Memory guard for heavy apps
+
+A phone has far less memory than it seems: Android itself takes 3+ GB, and when a big app (a stack
+of JVMs, a database) starts on a phone without headroom, it thrashes its swap until the display and
+SSH stop responding. Mark such apps **heavy** and the agent guards them:
+
+```bash
+curl -X PATCH -H "X-Backseat-Token: $TOKEN" -H "Content-Type: application/json" \
+     -d '{"heavy": true}' http://127.0.0.1:8080/apps/sprout
+```
+
+- **Start check.** A heavy app starts (API start, create, boot, crash restart) only while at least
+  `start_min_available_mb` (2500) is available and swap is at most `start_max_swap_percent` (50).
+  Otherwise the API answers `409` with the reasons, and the watchdog retries automatic starts every
+  `check_interval_seconds` (30) without counting them as crashes.
+- **Boot delay.** After the agent starts, heavy apps wait `boot_delay_seconds` (120) before their
+  first start, so they don't pile onto a phone that is still booting. Light apps start at once.
+- **Stop.** Every check interval, if available memory falls below `stop_below_available_mb` (1200)
+  or swap rises above `stop_above_swap_percent` (75), every heavy app is stopped and marked
+  stopped, and the guard **trips**. No heavy app starts again until you clear it:
+  `curl -X POST -H "X-Backseat-Token: $TOKEN" http://127.0.0.1:8080/guard/clear`.
+- `GET /guard` shows the limits, the latest reading and the trip, if any.
+
+Limits come from `~/.backseat/agent/guard.json` (any subset; missing file = the defaults above).
+The guard reads `/proc/meminfo`; it ignores the load average, which on MediaTek phones reads 10+ at
+idle because of kernel threads that never leave uninterruptible sleep. Light apps are never touched.
+
 ---
 
 ## Security
