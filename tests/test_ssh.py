@@ -311,3 +311,67 @@ def test_upload_relative_remote_dir_creates_relative_dir(tmp_path, monkeypatch):
 
     assert "relapp" in sftp.dirs
     assert "/relapp" not in sftp.dirs
+
+
+def _many_files(tmp_path, n=40):
+    src = tmp_path / "many"
+    for i in range(n):
+        f = src / f"d{i % 4}" / f"f{i}.txt"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(str(i))
+    return src
+
+
+def test_upload_uses_every_channel_and_sends_each_file_once(tmp_path, monkeypatch):
+    src = _many_files(tmp_path)
+    sftp = FakeSFTP()
+    fake = FakeParamikoClient(sftp=sftp)
+    opened = []
+    monkeypatch.setattr(fake, "open_sftp", lambda: opened.append(1) or sftp)
+    monkeypatch.setattr(ssh_mod.paramiko, "SSHClient", lambda: fake)
+
+    with SSHClient(_conn(auth_method="password", key_path=None), password="pw") as client:
+        uploaded = client.upload(src, "/app")
+
+    assert len(opened) == ssh_mod.UPLOAD_CHANNELS
+    assert sorted(uploaded) == sorted(r for _, r in sftp.put_calls)
+    assert len(set(uploaded)) == 40
+    assert sftp.files["/app/d1/f5.txt"] == b"5"
+
+
+def test_upload_survives_a_server_that_refuses_extra_channels(tmp_path, monkeypatch):
+    src = _many_files(tmp_path)
+    sftp = FakeSFTP()
+    fake = FakeParamikoClient(sftp=sftp)
+    opened = []
+
+    def open_sftp():
+        opened.append(1)
+        if len(opened) > 1:
+            raise ssh_mod.paramiko.SSHException("Channel closed.")
+        return sftp
+
+    monkeypatch.setattr(fake, "open_sftp", open_sftp)
+    monkeypatch.setattr(ssh_mod.paramiko, "SSHClient", lambda: fake)
+
+    with SSHClient(_conn(auth_method="password", key_path=None), password="pw") as client:
+        assert len(client.upload(src, "/app")) == 40
+    assert len(sftp.files) == 40
+
+
+def test_upload_raises_when_any_file_fails(tmp_path, monkeypatch):
+    src = _many_files(tmp_path)
+    sftp = FakeSFTP()
+    real_put = sftp.put
+
+    def put(local, remote):
+        if remote.endswith("f17.txt"):
+            raise OSError("disk full")
+        real_put(local, remote)
+
+    monkeypatch.setattr(sftp, "put", put)
+    monkeypatch.setattr(ssh_mod.paramiko, "SSHClient", lambda: FakeParamikoClient(sftp=sftp))
+
+    with SSHClient(_conn(auth_method="password", key_path=None), password="pw") as client:
+        with pytest.raises(OSError, match="disk full"):
+            client.upload(src, "/app")
