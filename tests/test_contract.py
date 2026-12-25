@@ -67,10 +67,10 @@ def bridge(flask_client, monkeypatch):
         )
 
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(health.httpx, "get", http_client.get)
-    monkeypatch.setattr(health.httpx, "post", http_client.post)
-    monkeypatch.setattr(health.httpx, "delete", http_client.delete)
-    monkeypatch.setattr(health.httpx, "stream", http_client.stream)
+    monkeypatch.setattr(health._http, "get", http_client.get)
+    monkeypatch.setattr(health._http, "post", http_client.post)
+    monkeypatch.setattr(health._http, "delete", http_client.delete)
+    monkeypatch.setattr(health._http, "stream", http_client.stream)
     monkeypatch.setattr(health, "_lan_reachable", lambda conn, timeout=0.5: False)
     try:
         yield http_client

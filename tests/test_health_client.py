@@ -61,10 +61,10 @@ def _install_mock_transport(monkeypatch, handler):
         return handler(request)
 
     client = httpx.Client(transport=httpx.MockTransport(wrapped))
-    monkeypatch.setattr(httpx, "get", client.get)
-    monkeypatch.setattr(httpx, "post", client.post)
-    monkeypatch.setattr(httpx, "delete", client.delete)
-    monkeypatch.setattr(httpx, "stream", client.stream)
+    monkeypatch.setattr(health._http, "get", client.get)
+    monkeypatch.setattr(health._http, "post", client.post)
+    monkeypatch.setattr(health._http, "delete", client.delete)
+    monkeypatch.setattr(health._http, "stream", client.stream)
     return recorded
 
 
