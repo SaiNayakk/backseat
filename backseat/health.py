@@ -4,6 +4,7 @@ Fetches health stats and runs commands via the agent API.
 """
 
 import socket
+import time
 from typing import Iterator, Optional
 
 import httpx
@@ -142,11 +143,24 @@ def _sync_remote_url(conn: PhoneConnection) -> None:
     conn.remote_url = new_url
 
 
+# (ip, port) -> (when checked, reachable on LAN). Without this every call paid for a probe
+# connection and a /remote/status request before its own. Forgotten as soon as a call fails, so
+# leaving or joining the WiFi is noticed on the next one.
+_routes: dict[tuple[str, int], tuple[float, bool]] = {}
+ROUTE_TTL = 10.0
+
+
 def _base_url(conn: PhoneConnection) -> str:
     """LAN address by default; falls back to the agent's own remote quick-tunnel
     URL (see backseat remote enable) when the phone isn't reachable on LAN."""
-    if _lan_reachable(conn):
-        _sync_remote_url(conn)
+    key = (conn.ip, conn.port)
+    checked_at, on_lan = _routes.get(key, (0.0, False))
+    if not checked_at or time.monotonic() - checked_at > ROUTE_TTL:
+        on_lan = _lan_reachable(conn)
+        if on_lan:
+            _sync_remote_url(conn)
+        _routes[key] = (time.monotonic(), on_lan)
+    if on_lan:
         return f"http://{conn.ip}:{conn.port}"
     if conn.remote_url:
         return conn.remote_url.rstrip("/")
@@ -160,6 +174,7 @@ def _headers(conn: PhoneConnection) -> dict:
 def _agent_unreachable(conn: PhoneConnection, extra: str = "") -> BackseatError:
     """Builds an accurate unreachable message — whether the LAN address or the
     remote tunnel was actually attempted, not just always the LAN one."""
+    _routes.pop((conn.ip, conn.port), None)
     if conn.remote_url and not _lan_reachable(conn):
         msg = (
             f"Agent unreachable via remote tunnel ({conn.remote_url}).\n"
@@ -175,6 +190,7 @@ def _agent_unreachable(conn: PhoneConnection, extra: str = "") -> BackseatError:
 
 
 def _agent_timeout(conn: PhoneConnection) -> BackseatError:
+    _routes.pop((conn.ip, conn.port), None)
     if conn.remote_url and not _lan_reachable(conn):
         return BackseatError(f"Agent timed out via remote tunnel ({conn.remote_url}).")
     return BackseatError(f"Agent timed out at {conn.ip}:{conn.port}.")
@@ -186,6 +202,7 @@ def ping(conn: PhoneConnection) -> bool:
         r = _http.get(f"{_base_url(conn)}/ping", timeout=6.0)
         return r.status_code == 200
     except (httpx.ConnectError, httpx.TimeoutException):
+        _routes.pop((conn.ip, conn.port), None)
         return False
 
 
