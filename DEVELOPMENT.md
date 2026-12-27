@@ -101,6 +101,16 @@ pytest -q
 
 CI (`.github/workflows/ci.yml`) runs `python -m compileall -q backseat`, public endpoint smoke checks, and `python -m pytest -q tests` on pushes to `main` and pull requests.
 
+## Benchmarks
+```bash
+git worktree add --detach ../backseat-old origin/main
+python benchmarks/bench.py ../backseat-old . [startup client upload] [--seconds N]
+```
+
+Compares two checkouts by alternating between them, against a local stand-in for the phone with a
+simulated 10 ms network round trip. On a busy machine trust the CPU column and the best times over
+the wall-clock medians, and compare a checkout with itself to see how large the noise is.
+
 ## CLI Reference
 ```bash
 backseat init                     # pair with phone (QR + 8-char code)

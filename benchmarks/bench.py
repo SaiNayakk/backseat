@@ -6,6 +6,7 @@ network delay. Nothing leaves this machine and the real ~/.backseat is never rea
 """
 
 import argparse
+import io
 import json
 import os
 import queue
@@ -86,40 +87,44 @@ def serve() -> None:
     http = make_server("127.0.0.1", 0, agent.app, threaded=True)
     threading.Thread(target=http.serve_forever, daemon=True).start()
 
-    root = Path(os.environ["BENCH_ROOT"])
+    # In memory, so this machine's disk and antivirus aren't what gets measured.
+    tree: dict[str, io.BytesIO | None] = {"/": None}
 
     class Handle(paramiko.SFTPHandle):
-        pass
+        def close(self):
+            pass  # keep the contents
+
+        def stat(self):
+            return attrs(self.readfile)
+
+    def attrs(f):
+        a = paramiko.SFTPAttributes()
+        a.st_mode = 0o040755 if f is None else 0o100644
+        a.st_size = 0 if f is None else len(f.getbuffer())
+        return a
 
     class Files(paramiko.SFTPServerInterface):
-        def _p(self, path):
-            return root / path.lstrip("/")
-
         def canonicalize(self, path):
-            return "/home" if path == "." else path
+            return "/" if path == "." else path
 
         def stat(self, path):
-            try:
-                return paramiko.SFTPAttributes.from_stat(os.stat(self._p(path)))
-            except OSError as e:
-                return paramiko.SFTPServer.convert_errno(e.errno)
+            return attrs(tree[path]) if path in tree else paramiko.SFTP_NO_SUCH_FILE
 
         lstat = stat
 
         def mkdir(self, path, attr):
-            try:
-                os.mkdir(self._p(path))
-            except OSError as e:
-                return paramiko.SFTPServer.convert_errno(e.errno)
+            if path in tree or (path.rpartition("/")[0] or "/") not in tree:
+                return paramiko.SFTP_FAILURE
+            tree[path] = None
             return paramiko.SFTP_OK
 
         def open(self, path, flags, attr):
-            try:
-                f = open(self._p(path), "wb")
-            except OSError as e:
-                return paramiko.SFTPServer.convert_errno(e.errno)
+            if path.rpartition("/")[0] not in tree:
+                return paramiko.SFTP_NO_SUCH_FILE
+            if flags & os.O_WRONLY:
+                tree[path] = io.BytesIO()
             h = Handle(flags)
-            h.writefile = h.readfile = f
+            h.readfile = h.writefile = tree[path]
             return h
 
     class Auth(paramiko.ServerInterface):
@@ -175,15 +180,18 @@ def child(scenario: str) -> None:
         def work():
             assert len(client.upload(src, remote)) == FILES
 
+    checked = False
     for _ in sys.stdin:
         remote = f"/up{random.getrandbits(48):x}"
         wall, cpu = time.perf_counter(), time.process_time()
         work()
         print(json.dumps([(time.perf_counter() - wall) * 1000, (time.process_time() - cpu) * 1000]), flush=True)
-        if scenario == "upload":
-            got = Path(os.environ["BENCH_ROOT"]) / remote.lstrip("/")
-            for f in src.rglob("*"):
-                assert f.is_dir() or (got / f.relative_to(src)).read_bytes() == f.read_bytes(), f
+        if scenario == "upload" and not checked:  # once per worker, outside the timed part
+            sftp = client._client.open_sftp()
+            for f in (f for f in src.rglob("*") if f.is_file()):
+                with sftp.open(f"{remote}/{f.relative_to(src).as_posix()}") as got:
+                    assert got.read() == f.read_bytes(), f
+            checked = True
 
 
 # ── driver ─────────────────────────────────────────────────────────────────────
@@ -215,11 +223,9 @@ def main() -> None:
             f = t / "src" / f"d{i % DIRS}" / "nested" / f"f{i}.txt"
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_bytes(os.urandom(2048))
-        (t / "root").mkdir()
         (t / ".backseat").mkdir()
         (t / ".backseat" / "config.json").write_text('{"connections": [], "commands": []}')
-        env = {**os.environ, "HOME": tmp, "USERPROFILE": tmp, "BENCH_ROOT": str(t / "root"),
-               "BENCH_FILES": str(t / "src"), "PYTHONIOENCODING": "utf-8"}
+        env = {**os.environ, "HOME": tmp, "USERPROFILE": tmp, "BENCH_FILES": str(t / "src"), "PYTHONIOENCODING": "utf-8"}
         srv = subprocess.Popen([sys.executable, str(HERE), "--serve"],
                                stdout=subprocess.PIPE, text=True, env={**env, "PYTHONPATH": srcs[0]})
         env["BENCH_PORTS"] = srv.stdout.readline().strip()
@@ -235,7 +241,10 @@ def main() -> None:
         def measure(i):
             workers[i].stdin.write("go\n")
             workers[i].stdin.flush()
-            return json.loads(workers[i].stdout.readline())
+            line = workers[i].stdout.readline()
+            if not line:
+                sys.exit(f"worker for {srcs[i]} died, exit code {workers[i].wait(10)}")
+            return json.loads(line)
 
         try:
             for sc in args.scenarios or ["startup", "client", "upload"]:
