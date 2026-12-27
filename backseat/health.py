@@ -4,6 +4,7 @@ Fetches health stats and runs commands via the agent API.
 """
 
 import socket
+import time
 from typing import Iterator, Optional
 
 import httpx
@@ -73,6 +74,40 @@ class AppInfo(BaseModel):
 
 # ── Client ─────────────────────────────────────────────────────────────────────
 
+class _Http:
+    """httpx.get/post/... on a shared client.
+
+    The module-level httpx functions build a client per call, and each one loads the whole CA
+    bundle into a new TLS context, which costs far more than the request itself."""
+
+    def __init__(self) -> None:
+        self._clients: dict[bool, httpx.Client] = {}
+
+    def _client(self, url: str) -> httpx.Client:
+        tls = url.startswith("https:")
+        if tls not in self._clients:
+            # Certificates are always verified for https (the remote tunnel). The other client
+            # only ever sees plain-http LAN URLs, where there is nothing to verify, so it
+            # skips loading the CA bundle.
+            self._clients[tls] = httpx.Client(verify=tls)
+        return self._clients[tls]
+
+    def get(self, url: str, **kwargs) -> httpx.Response:
+        return self._client(url).get(url, **kwargs)
+
+    def post(self, url: str, **kwargs) -> httpx.Response:
+        return self._client(url).post(url, **kwargs)
+
+    def delete(self, url: str, **kwargs) -> httpx.Response:
+        return self._client(url).delete(url, **kwargs)
+
+    def stream(self, method: str, url: str, **kwargs):
+        return self._client(url).stream(method, url, **kwargs)
+
+
+_http = _Http()
+
+
 def _lan_reachable(conn: PhoneConnection, timeout: float = 0.5) -> bool:
     try:
         with socket.create_connection((conn.ip, conn.port), timeout=timeout):
@@ -87,7 +122,7 @@ def _sync_remote_url(conn: PhoneConnection) -> None:
     silently goes stale and remote access breaks the next time you're off
     WiFi. Refreshes and persists it now, while we can still reach the agent."""
     try:
-        r = httpx.get(
+        r = _http.get(
             f"http://{conn.ip}:{conn.port}/remote/status",
             headers=_headers(conn),
             timeout=2.0,
@@ -108,11 +143,24 @@ def _sync_remote_url(conn: PhoneConnection) -> None:
     conn.remote_url = new_url
 
 
+# (ip, port) -> (when checked, reachable on LAN). Without this every call paid for a probe
+# connection and a /remote/status request before its own. Forgotten as soon as a call fails, so
+# leaving or joining the WiFi is noticed on the next one.
+_routes: dict[tuple[str, int], tuple[float, bool]] = {}
+ROUTE_TTL = 10.0
+
+
 def _base_url(conn: PhoneConnection) -> str:
     """LAN address by default; falls back to the agent's own remote quick-tunnel
     URL (see backseat remote enable) when the phone isn't reachable on LAN."""
-    if _lan_reachable(conn):
-        _sync_remote_url(conn)
+    key = (conn.ip, conn.port)
+    checked_at, on_lan = _routes.get(key, (0.0, False))
+    if not checked_at or time.monotonic() - checked_at > ROUTE_TTL:
+        on_lan = _lan_reachable(conn)
+        if on_lan:
+            _sync_remote_url(conn)
+        _routes[key] = (time.monotonic(), on_lan)
+    if on_lan:
         return f"http://{conn.ip}:{conn.port}"
     if conn.remote_url:
         return conn.remote_url.rstrip("/")
@@ -126,6 +174,7 @@ def _headers(conn: PhoneConnection) -> dict:
 def _agent_unreachable(conn: PhoneConnection, extra: str = "") -> BackseatError:
     """Builds an accurate unreachable message — whether the LAN address or the
     remote tunnel was actually attempted, not just always the LAN one."""
+    _routes.pop((conn.ip, conn.port), None)
     if conn.remote_url and not _lan_reachable(conn):
         msg = (
             f"Agent unreachable via remote tunnel ({conn.remote_url}).\n"
@@ -141,6 +190,7 @@ def _agent_unreachable(conn: PhoneConnection, extra: str = "") -> BackseatError:
 
 
 def _agent_timeout(conn: PhoneConnection) -> BackseatError:
+    _routes.pop((conn.ip, conn.port), None)
     if conn.remote_url and not _lan_reachable(conn):
         return BackseatError(f"Agent timed out via remote tunnel ({conn.remote_url}).")
     return BackseatError(f"Agent timed out at {conn.ip}:{conn.port}.")
@@ -149,15 +199,16 @@ def _agent_timeout(conn: PhoneConnection) -> BackseatError:
 def ping(conn: PhoneConnection) -> bool:
     """Check if agent is reachable. Returns True/False."""
     try:
-        r = httpx.get(f"{_base_url(conn)}/ping", timeout=6.0)
+        r = _http.get(f"{_base_url(conn)}/ping", timeout=6.0)
         return r.status_code == 200
     except (httpx.ConnectError, httpx.TimeoutException):
+        _routes.pop((conn.ip, conn.port), None)
         return False
 
 
 def get_health(conn: PhoneConnection) -> HealthSnapshot:
     try:
-        r = httpx.get(
+        r = _http.get(
             f"{_base_url(conn)}/health",
             headers=_headers(conn),
             timeout=10.0,
@@ -174,7 +225,7 @@ def get_health(conn: PhoneConnection) -> HealthSnapshot:
 
 def run_command(conn: PhoneConnection, command: str) -> CommandResult:
     try:
-        r = httpx.post(
+        r = _http.post(
             f"{_base_url(conn)}/run",
             headers=_headers(conn),
             json={"command": command},
@@ -192,7 +243,7 @@ def run_command(conn: PhoneConnection, command: str) -> CommandResult:
 
 def get_tunnel_status(conn: PhoneConnection) -> TunnelStatus:
     try:
-        r = httpx.get(
+        r = _http.get(
             f"{_base_url(conn)}/tunnel/status",
             headers=_headers(conn),
             timeout=8.0,
@@ -209,7 +260,7 @@ def get_tunnel_status(conn: PhoneConnection) -> TunnelStatus:
 
 def start_tunnel(conn: PhoneConnection, port: int) -> TunnelStatus:
     try:
-        r = httpx.post(
+        r = _http.post(
             f"{_base_url(conn)}/tunnel/start",
             headers=_headers(conn),
             json={"port": port},
@@ -227,7 +278,7 @@ def start_tunnel(conn: PhoneConnection, port: int) -> TunnelStatus:
 
 def stop_tunnel(conn: PhoneConnection) -> None:
     try:
-        r = httpx.post(
+        r = _http.post(
             f"{_base_url(conn)}/tunnel/stop",
             headers=_headers(conn),
             timeout=10.0,
@@ -247,7 +298,7 @@ def stop_tunnel(conn: PhoneConnection) -> None:
 
 def get_remote_status(conn: PhoneConnection) -> RemoteStatus:
     try:
-        r = httpx.get(
+        r = _http.get(
             f"{_base_url(conn)}/remote/status",
             headers=_headers(conn),
             timeout=8.0,
@@ -264,7 +315,7 @@ def get_remote_status(conn: PhoneConnection) -> RemoteStatus:
 
 def enable_remote(conn: PhoneConnection) -> RemoteStatus:
     try:
-        r = httpx.post(
+        r = _http.post(
             f"{_base_url(conn)}/remote/enable",
             headers=_headers(conn),
             timeout=15.0,
@@ -281,7 +332,7 @@ def enable_remote(conn: PhoneConnection) -> RemoteStatus:
 
 def disable_remote(conn: PhoneConnection) -> None:
     try:
-        r = httpx.post(
+        r = _http.post(
             f"{_base_url(conn)}/remote/disable",
             headers=_headers(conn),
             timeout=10.0,
@@ -301,7 +352,7 @@ def disable_remote(conn: PhoneConnection) -> None:
 
 def create_app(conn: PhoneConnection, name: str, command: str, cwd: Optional[str] = None) -> AppInfo:
     try:
-        r = httpx.post(
+        r = _http.post(
             f"{_base_url(conn)}/apps",
             headers=_headers(conn),
             json={"name": name, "command": command, "cwd": cwd},
@@ -323,7 +374,7 @@ def create_app(conn: PhoneConnection, name: str, command: str, cwd: Optional[str
 
 def list_apps(conn: PhoneConnection) -> list[AppInfo]:
     try:
-        r = httpx.get(f"{_base_url(conn)}/apps", headers=_headers(conn), timeout=8.0)
+        r = _http.get(f"{_base_url(conn)}/apps", headers=_headers(conn), timeout=8.0)
         r.raise_for_status()
         return [AppInfo.model_validate(a) for a in r.json()]
     except httpx.ConnectError:
@@ -338,7 +389,7 @@ def list_apps(conn: PhoneConnection) -> list[AppInfo]:
 
 def _apps_action(conn: PhoneConnection, name: str, action: str) -> AppInfo:
     try:
-        r = httpx.post(
+        r = _http.post(
             f"{_base_url(conn)}/apps/{name}/{action}",
             headers=_headers(conn),
             timeout=15.0,
@@ -371,7 +422,7 @@ def restart_app(conn: PhoneConnection, name: str) -> AppInfo:
 
 def remove_app(conn: PhoneConnection, name: str) -> None:
     try:
-        r = httpx.delete(f"{_base_url(conn)}/apps/{name}", headers=_headers(conn), timeout=10.0)
+        r = _http.delete(f"{_base_url(conn)}/apps/{name}", headers=_headers(conn), timeout=10.0)
         if r.status_code == 404:
             raise BackseatError(f"No app named '{name}'. Run [bold]backseat apps list[/bold].")
         r.raise_for_status()
@@ -387,7 +438,7 @@ def remove_app(conn: PhoneConnection, name: str) -> None:
 
 def get_app_logs(conn: PhoneConnection, name: str, lines: int = 200) -> list[str]:
     try:
-        r = httpx.get(
+        r = _http.get(
             f"{_base_url(conn)}/apps/{name}/logs",
             headers=_headers(conn),
             params={"lines": lines},
@@ -410,7 +461,7 @@ def get_app_logs(conn: PhoneConnection, name: str, lines: int = 200) -> list[str
 def stream_app_logs(conn: PhoneConnection, name: str) -> Iterator[str]:
     """Yields new log lines as they're written. Blocks until interrupted."""
     try:
-        with httpx.stream(
+        with _http.stream(
             "GET",
             f"{_base_url(conn)}/apps/{name}/logs",
             headers=_headers(conn),

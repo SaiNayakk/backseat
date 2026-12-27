@@ -61,10 +61,10 @@ def _install_mock_transport(monkeypatch, handler):
         return handler(request)
 
     client = httpx.Client(transport=httpx.MockTransport(wrapped))
-    monkeypatch.setattr(httpx, "get", client.get)
-    monkeypatch.setattr(httpx, "post", client.post)
-    monkeypatch.setattr(httpx, "delete", client.delete)
-    monkeypatch.setattr(httpx, "stream", client.stream)
+    monkeypatch.setattr(health._http, "get", client.get)
+    monkeypatch.setattr(health._http, "post", client.post)
+    monkeypatch.setattr(health._http, "delete", client.delete)
+    monkeypatch.setattr(health._http, "stream", client.stream)
     return recorded
 
 
@@ -516,3 +516,47 @@ def test_lan_reachable_syncs_new_remote_url_into_config(tmp_path, monkeypatch, c
     assert conn.remote_url == "https://new.trycloudflare.com"
     reloaded = load_config()
     assert reloaded.connections[0].remote_url == "https://new.trycloudflare.com"
+
+
+def test_lan_check_is_shared_between_calls_and_redone_after_a_failure(monkeypatch, conn):
+    probes = []
+    monkeypatch.setattr(health, "_lan_reachable", lambda c, timeout=0.5: probes.append(1) or True)
+    up = True
+
+    def handler(request):
+        if not up:
+            raise httpx.ConnectError("gone")
+        return httpx.Response(200, json=[] if request.url.path == "/apps" else {"active": False})
+
+    recorded = _install_mock_transport(monkeypatch, handler)
+    list_apps(conn)
+    list_apps(conn)
+    assert len(probes) == 1
+    assert [r.url.path for r in recorded] == ["/remote/status", "/apps", "/apps"]
+
+    up = False
+    with pytest.raises(BackseatError):
+        list_apps(conn)
+    up = True
+    list_apps(conn)
+    assert len(probes) == 2
+
+
+def test_lan_check_expires(monkeypatch, conn):
+    probes = []
+    monkeypatch.setattr(health, "_lan_reachable", lambda c, timeout=0.5: bool(probes.append(1)))
+    monkeypatch.setattr(health, "ROUTE_TTL", -1.0)
+    _install_mock_transport(monkeypatch, lambda r: httpx.Response(200, json=[]))
+    list_apps(conn)
+    list_apps(conn)
+    assert len(probes) == 2
+
+
+def test_https_client_still_verifies_certificates():
+    import ssl
+
+    http = health._Http()
+    ctx = http._client("https://x.trycloudflare.com")._transport._pool._ssl_context
+    assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    assert http._client("https://x.trycloudflare.com") is http._client("https://y.trycloudflare.com")
+    assert http._client("http://192.168.1.5:8080") is not http._client("https://x.trycloudflare.com")

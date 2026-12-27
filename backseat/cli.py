@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Optional
 
 import click
-import httpx
 import typer
 
 # Some terminals (notably Windows' default console codepage) can't encode the
@@ -20,6 +19,7 @@ if hasattr(sys.stdout, "reconfigure"):
     except (ValueError, OSError):
         pass
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -34,8 +34,6 @@ from backseat.config import (
     load_config,
     save_config,
 )
-from backseat import health as agent
-from backseat.ssh import SSHClient
 
 app = typer.Typer(
     help="Backseat — your phone does the work.",
@@ -51,6 +49,19 @@ app.add_typer(apps_app, name="apps")
 remote_app = typer.Typer(help="Reach your phone without being on the same WiFi.", no_args_is_help=True)
 app.add_typer(remote_app, name="remote")
 
+
+class _Agent:
+    """backseat.health, imported on first use: it needs httpx, which is slow to load and which
+    commands like `list` and `--help` never touch."""
+
+    def __getattr__(self, name: str):
+        from backseat import health
+
+        return getattr(health, name)
+
+
+agent = _Agent()
+
 console = Console()
 err_console = Console(stderr=True)
 
@@ -62,6 +73,15 @@ def _exit(msg: str) -> None:
 
 def _ok(msg: str) -> None:
     console.print(f"[bold green]✓[/bold green] {msg}")
+
+
+def _ssh_client(conn: PhoneConnection, password: Optional[str]):
+    # Imported here because paramiko is slow to load and only deploys and the SSH fallback use it.
+    try:
+        from backseat.ssh import SSHClient
+    except ImportError as e:
+        _exit(escape(str(e)))
+    return SSHClient(conn, password=password)
 
 
 def _default_app_name(remote: str) -> str:
@@ -119,6 +139,8 @@ def init(
 
     # Pair — exchange pairing code for session token
     console.print("[dim]Pairing...[/dim]")
+    import httpx
+
     try:
         r = httpx.post(
             f"http://{ip}:{port}/pair",
@@ -230,7 +252,7 @@ def deploy(
     console.print(f"\n[dim]Connecting to[/dim] [bold]{conn.name}[/bold] [dim]({conn.ip})...[/dim]")
 
     try:
-        with SSHClient(conn, password=password) as ssh:
+        with _ssh_client(conn, password) as ssh:
             console.print(f"[dim]Uploading[/dim] [bold]{local}[/bold] [dim]→[/dim] [bold]{remote}[/bold]")
 
             from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
@@ -304,7 +326,7 @@ def run(
         password = typer.prompt("SSH password", hide_input=True)
 
     try:
-        with SSHClient(conn, password=password) as ssh:
+        with _ssh_client(conn, password) as ssh:
             out, err, code = ssh.run(cmd.command)
             if out.strip():
                 console.print(out.strip())

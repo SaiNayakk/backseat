@@ -4,7 +4,9 @@ Pure logic — no I/O, no prompts. All credentials passed in.
 """
 
 import os
+import queue
 import socket
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -17,6 +19,9 @@ except ImportError:
     ) from None
 
 from backseat.config import PhoneConnection, BackseatError
+
+# OpenSSH allows 10 sessions per connection by default (MaxSessions).
+UPLOAD_CHANNELS = 8
 
 
 class SSHClient:
@@ -109,7 +114,7 @@ class SSHClient:
                 sftp.put(str(local), resolved_remote)
                 uploaded.append(resolved_remote)
             elif local.is_dir():
-                uploaded.extend(_upload_dir(sftp, local, resolved_remote))
+                uploaded.extend(_upload_dir(self._client, sftp, local, resolved_remote))
             else:
                 raise BackseatError(f"Local path not found: {local}")
         finally:
@@ -174,17 +179,72 @@ def _ensure_remote_dir(sftp: paramiko.SFTPClient, remote_dir: str) -> None:
                 pass
 
 
-def _upload_dir(sftp: paramiko.SFTPClient, local_dir: Path, remote_dir: str) -> list[str]:
+def _upload_dir(client: paramiko.SSHClient, sftp: paramiko.SFTPClient, local_dir: Path, remote_dir: str) -> list[str]:
     """Recursively upload a directory. Returns list of uploaded remote paths."""
-    uploaded: list[str] = []
     _ensure_remote_dir(sftp, remote_dir)
 
-    for item in local_dir.iterdir():
-        remote_path = f"{remote_dir}/{item.name}"
-        if item.is_file():
-            sftp.put(str(item), remote_path)
-            uploaded.append(remote_path)
-        elif item.is_dir():
-            uploaded.extend(_upload_dir(sftp, item, remote_path))
+    files: list[tuple[Path, str]] = []
+    pending = [(local_dir, remote_dir)]
+    while pending:
+        local, remote = pending.pop()
+        for item in local.iterdir():
+            remote_path = f"{remote}/{item.name}"
+            if item.is_file():
+                files.append((item, remote_path))
+            elif item.is_dir():
+                # The parent exists by now, so this is the only level that can be missing.
+                try:
+                    sftp.mkdir(remote_path)
+                except (IOError, OSError):
+                    pass  # already there; if not, the uploads into it fail with a clear error
+                pending.append((item, remote_path))
 
-    return uploaded
+    _put_files(client, sftp, files)
+    return [remote for _, remote in files]
+
+
+def _put_files(client: paramiko.SSHClient, sftp: paramiko.SFTPClient, files: list[tuple[Path, str]]) -> None:
+    """Upload files over several SFTP channels of the one connection.
+
+    Each file costs a few network round trips whatever its size, so one at a time a folder of
+    small files spends nearly all its time waiting. The first error stops the rest and is raised."""
+    todo = queue.SimpleQueue()
+    for f in files:
+        todo.put(f)
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def drain(channel: paramiko.SFTPClient) -> None:
+        try:
+            while not stop.is_set():
+                local, remote = todo.get_nowait()
+                channel.put(str(local), remote)
+        except queue.Empty:
+            pass
+        except BaseException as e:
+            errors.append(e)
+            stop.set()
+
+    def extra_channel() -> None:
+        try:
+            channel = client.open_sftp()
+        except Exception:
+            return  # the server allows fewer sessions; the other channels take the work
+        try:
+            drain(channel)
+        finally:
+            channel.close()
+
+    threads = [
+        threading.Thread(target=extra_channel, daemon=True) for _ in range(min(UPLOAD_CHANNELS, len(files)) - 1)
+    ]
+    for t in threads:
+        t.start()
+    try:
+        drain(sftp)
+        for t in threads:
+            t.join()
+    finally:
+        stop.set()
+    if errors:
+        raise errors[0]
